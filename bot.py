@@ -1423,7 +1423,7 @@ def scanner_text(ev: str, d: dict, name: str) -> str:
 
 @app.get("/scanner/demo")
 async def scanner_demo(key: str = "", symbol: str = "XAUUSD", price: float = 4123.45, side: str = "sell", result: str = "tp"):
-    """Open this link in a browser to post an example trade (get ready, entry, risk free, result) in the Failed Break channel."""
+    """Open this link in a browser to post an example trade (trade with chart, risk free, result) in the Failed Break channel."""
     if not SCANNER_KEY or key != SCANNER_KEY:
         raise HTTPException(status_code=403)
     t = asyncio.create_task(_demo(symbol, price, side, result))
@@ -1450,7 +1450,7 @@ async def _demo(symbol: str, price: float, side: str, result: str):
         ready = {**ready, "entry": str(swing), "sl": str(sl_tip)}
     except Exception as exc:
         print("demo chart failed:", repr(exc), flush=True)
-    steps = [("ready", ready), ("new", base), ("rfat", base), ("rf", base)]
+    steps = [("new", base), ("rfat", base), ("rf", base)]
     steps.append(("tp", {**base, "month_r": 4.0}) if result == "tp" else ("be", {**base, "r": "0"}) if result == "be" else ("sl", base))
     chat = SCANNER_CHATS.get(name) or SCANNER_CHAT_ID
     topic = _topic_for(name, base)
@@ -1536,7 +1536,7 @@ async def scanner_fb_topics(key: str = ""):
 
 _SEEN = {}
 _TASKS = set()
-_READY = {}
+_RF_MSG = {}  # setup id -> its 'Risk free point @' message, so it can be removed with the trade
 _SCAN_LOCK = asyncio.Lock()
 
 
@@ -1588,19 +1588,28 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
         async with httpx.AsyncClient(timeout=30) as client:
             sent = (await client.post(f"{SCANNER_TG}/sendMessage", json=msg)).json()
         return {"ok": bool(sent.get("ok")), "telegram": sent.get("description", "")}
-    if name == "SDX Failed Break" and ev in ("ready", "cancel"):
-        msg = {"chat_id": SCANNER_CHATS.get(name) or SCANNER_CHAT_ID, "text": scanner_text(ev, d, name)}
-        if topic:
-            msg["message_thread_id"] = topic
-        if ev == "cancel" and _READY.get(sid):
-            msg["reply_parameters"] = {"message_id": _READY[sid], "allow_sending_without_reply": True}
+    if name == "SDX Failed Break" and ev == "ready":
+        # no "setup forming" message any more: the channel only gets the trade itself, with its chart
+        return {"ok": True, "note": "setup forming is not posted"}
+    if name == "SDX Failed Break" and ev == "cancel":
+        # no "no entry" message: if a trade was already posted for this setup, delete it so the channel stays clean
         async with httpx.AsyncClient(timeout=30) as client:
-            sent = (await client.post(f"{SCANNER_TG}/sendMessage", json=msg)).json()
-        if ev == "ready":
-            _READY[sid] = (sent.get("result") or {}).get("message_id")
-            if len(_READY) > 200:
-                _READY.pop(next(iter(_READY)))
-        return
+            rows = (await client.get(f"{SUPABASE_URL}/rest/v1/scanner_signals", headers=SB_HEADERS,
+                                     params={"setup_id": f"eq.{sid}", "select": "tg_msg,status"})).json()
+            row = rows[0] if rows else None
+            if not row or row.get("status") not in ("waiting", "triggered"):
+                return {"ok": True, "note": "nothing posted, nothing to remove"}
+            chat = SCANNER_CHATS.get(name) or SCANNER_CHAT_ID
+            for mid in (row.get("tg_msg"), _RF_MSG.pop(sid, None)):
+                if mid:
+                    r = (await client.post(f"{SCANNER_TG}/deleteMessage", json={"chat_id": chat, "message_id": mid})).json()
+                    if not r.get("ok"):
+                        print("delete failed:", r.get("description"), flush=True)
+            await client.patch(f"{SUPABASE_URL}/rest/v1/scanner_signals",
+                               headers={**SB_HEADERS, "Content-Type": "application/json", "Prefer": "return=minimal"},
+                               params={"setup_id": f"eq.{sid}"},
+                               json={"status": "cancelled", "updated_at": datetime.now(timezone.utc).isoformat()})
+        return {"ok": True}
     hdr = {**SB_HEADERS, "Content-Type": "application/json"}
     now = datetime.now(timezone.utc).isoformat()
 
@@ -1634,8 +1643,6 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
             msg["message_thread_id"] = topic
         if row and row.get("tg_msg"):
             msg["reply_parameters"] = {"message_id": row["tg_msg"], "allow_sending_without_reply": True}
-        elif ev == "new" and _READY.get(sid):
-            msg["reply_parameters"] = {"message_id": _READY[sid], "allow_sending_without_reply": True}
         tg_msg = None
         if SCANNER_BOT_TOKEN:
             fb_new = name == "SDX Failed Break" and ev == "new"
@@ -1646,7 +1653,11 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
                     rf_msg["message_thread_id"] = topic
                 if tg_msg:
                     rf_msg["reply_parameters"] = {"message_id": tg_msg, "allow_sending_without_reply": True}
-                await _tg_send(client, rf_msg)
+                rf_id = await _tg_send(client, rf_msg)
+                if rf_id:
+                    _RF_MSG[sid] = rf_id
+                    if len(_RF_MSG) > 300:
+                        _RF_MSG.pop(next(iter(_RF_MSG)))
 
         if ev == "new":
             await client.post(f"{SUPABASE_URL}/rest/v1/scanner_signals", headers={**hdr, "Prefer": "return=minimal"},
