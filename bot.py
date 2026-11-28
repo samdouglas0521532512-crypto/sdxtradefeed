@@ -18,7 +18,7 @@ import hashlib
 import hmac
 import time
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -1468,7 +1468,8 @@ async def _demo(symbol: str, price: float, side: str, result: str):
             if prev:
                 msg["reply_parameters"] = {"message_id": prev, "allow_sending_without_reply": True}
             try:
-                mid = await _tg_send(client, msg, _chart(data) if ev == "new" else None)
+                photo = (await _tv_chart(client, data) or _chart(data)) if ev == "new" else None
+                mid = await _tg_send(client, msg, photo)
                 if ev in ("ready", "new"):
                     prev = mid or prev
             except Exception as exc:
@@ -1496,6 +1497,78 @@ async def _tg_send(client, msg: dict, photo: bytes = None):
     if not sent.get("ok"):
         print("telegram send failed:", sent.get("description"), msg.get("text", "")[:60], flush=True)
     return (sent.get("result") or {}).get("message_id")
+
+
+# ---------- real TradingView screenshot of Sam's saved layout (chart-img.com) ----------
+# Render settings: CHARTIMG_KEY (chart-img API key), CHARTIMG_LAYOUT (the id in the layout link,
+# tradingview.com/chart/<ID>/), and for a private layout / own indicator TV_SESSION + TV_SESSION_SIGN.
+# CHARTIMG_SYMBOLS can set the exact TradingView symbol per pair, e.g. XAUUSD=OANDA:XAUUSD,GER30=PEPPERSTONE:GER40
+CHARTIMG_KEY = os.environ.get("CHARTIMG_KEY", "")
+CHARTIMG_LAYOUT = os.environ.get("CHARTIMG_LAYOUT", "")
+TV_SESSION = os.environ.get("TV_SESSION", "")
+TV_SESSION_SIGN = os.environ.get("TV_SESSION_SIGN", "")
+_TV_SYMBOLS = {"XAUUSD": "OANDA:XAUUSD", "EURUSD": "OANDA:EURUSD", "GBPUSD": "OANDA:GBPUSD", "GER30": "OANDA:DE30EUR"}
+
+
+def _tv_symbol(d: dict) -> str:
+    sym = str(d.get("tickerid") or d.get("symbol") or "").upper()
+    if ":" in sym:
+        return sym
+    own = {}
+    for part in os.environ.get("CHARTIMG_SYMBOLS", "").replace(" ", "").split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            own[k.upper()] = v
+    pair = _pair(d) or sym
+    if pair in own:
+        return own[pair]
+    if d.get("exchange"):
+        return f"{str(d['exchange']).upper()}:{sym}"
+    return _TV_SYMBOLS.get(pair, sym)
+
+
+def _tv_interval(tf) -> str:
+    tf = str(tf)
+    if tf.isdigit():
+        m = int(tf)
+        return f"{m // 60}h" if m >= 60 and m % 60 == 0 else f"{m}m"
+    return tf
+
+
+async def _tv_chart(client, d: dict):
+    """Screenshot of Sam's TradingView layout on this pair and timeframe. None if not set up or it fails."""
+    if not (CHARTIMG_KEY and CHARTIMG_LAYOUT):
+        return None
+    hdr = {"x-api-key": CHARTIMG_KEY, "content-type": "application/json"}
+    if TV_SESSION and TV_SESSION_SIGN:
+        hdr["tradingview-session-id"] = TV_SESSION
+        hdr["tradingview-session-id-sign"] = TV_SESSION_SIGN
+    body = {"symbol": _tv_symbol(d), "interval": _tv_interval(d.get("tf", "5")),
+            "width": int(os.environ.get("CHARTIMG_WIDTH", "1280")), "height": int(os.environ.get("CHARTIMG_HEIGHT", "720")),
+            "format": "png"}
+    try:
+        r = await client.post(f"https://api.chart-img.com/v2/tradingview/layout-chart/{CHARTIMG_LAYOUT}",
+                              headers=hdr, json=body, timeout=60)
+        if r.status_code == 200 and r.headers.get("content-type", "").startswith("image/"):
+            return r.content
+        print("chart-img failed:", r.status_code, r.text[:200], flush=True)
+    except Exception as exc:
+        print("chart-img failed:", repr(exc), flush=True)
+    return None
+
+
+@app.get("/scanner/chart-test")
+async def scanner_chart_test(key: str = "", symbol: str = "XAUUSD", tf: str = "5"):
+    """Open in a browser to see the TradingView screenshot the bot will send (checks the chart-img settings)."""
+    if not SCANNER_KEY or key != SCANNER_KEY:
+        raise HTTPException(status_code=403)
+    if not (CHARTIMG_KEY and CHARTIMG_LAYOUT):
+        return {"ok": False, "note": "Add CHARTIMG_KEY and CHARTIMG_LAYOUT on Render first."}
+    async with httpx.AsyncClient(timeout=60) as client:
+        png = await _tv_chart(client, {"symbol": symbol, "tf": tf})
+    if not png:
+        return {"ok": False, "note": "chart-img didn't send a picture back. Check the Render logs for the reason."}
+    return Response(content=png, media_type="image/png")
 
 
 def _chart(d: dict):
@@ -1646,7 +1719,10 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
         tg_msg = None
         if SCANNER_BOT_TOKEN:
             fb_new = name == "SDX Failed Break" and ev == "new"
-            tg_msg = await _tg_send(client, msg, _chart(d) if fb_new else None)
+            photo = None
+            if fb_new:
+                photo = await _tv_chart(client, d) or _chart(d)  # real TradingView screenshot, else the drawn chart
+            tg_msg = await _tg_send(client, msg, photo)
             if fb_new and float(d.get("rf") or 0) > 0:
                 rf_msg = {"chat_id": msg["chat_id"], "text": f"Risk free point @{_fmtc(float(d['rf']), float(d.get('pip') or 0.0001))}"}
                 if topic:
