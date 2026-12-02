@@ -1519,6 +1519,7 @@ CHARTIMG_KEY = os.environ.get("CHARTIMG_KEY", "")
 CHARTIMG_LAYOUT = os.environ.get("CHARTIMG_LAYOUT", "")
 TV_SESSION = os.environ.get("TV_SESSION", "")
 TV_SESSION_SIGN = os.environ.get("TV_SESSION_SIGN", "")
+_TV_LAST_ERR = {"why": ""}  # last chart-img error, shown on /scanner/chart-test
 _TV_SYMBOLS = {"XAUUSD": "OANDA:XAUUSD", "EURUSD": "OANDA:EURUSD", "GBPUSD": "OANDA:GBPUSD", "GER30": "OANDA:DE30EUR"}
 
 
@@ -1563,8 +1564,10 @@ async def _tv_chart(client, d: dict):
                               headers=hdr, json=body, timeout=60)
         if r.status_code == 200 and r.headers.get("content-type", "").startswith("image/"):
             return r.content
+        _TV_LAST_ERR["why"] = f"{r.status_code}: {r.text[:300]}"
         print("chart-img failed:", r.status_code, r.text[:200], flush=True)
     except Exception as exc:
+        _TV_LAST_ERR["why"] = repr(exc)
         print("chart-img failed:", repr(exc), flush=True)
     return None
 
@@ -1579,7 +1582,9 @@ async def scanner_chart_test(key: str = "", symbol: str = "XAUUSD", tf: str = "5
     async with httpx.AsyncClient(timeout=60) as client:
         png = await _tv_chart(client, {"symbol": symbol, "tf": tf})
     if not png:
-        return {"ok": False, "note": "chart-img didn't send a picture back. Check the Render logs for the reason."}
+        return {"ok": False, "note": "chart-img didn't send a picture back", "chart_img_said": _TV_LAST_ERR["why"],
+                "symbol_used": _tv_symbol({"symbol": symbol}), "layout": CHARTIMG_LAYOUT,
+                "tv_login_set": bool(TV_SESSION and TV_SESSION_SIGN)}
     return Response(content=png, media_type="image/png")
 
 
