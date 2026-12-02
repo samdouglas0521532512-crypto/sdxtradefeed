@@ -1883,10 +1883,53 @@ def _due(now: datetime) -> list:
     return due
 
 
+# ---------- session open messages for the Failed Break channel ----------
+# SESSION_TIMES on Render can change them, e.g. Asia=00:00,London=08:00,New York=13:30 (UK time, weekdays)
+def _sessions() -> list:
+    out = []
+    for part in os.environ.get("SESSION_TIMES", "Asia=00:00,London=08:00,New York=13:30").split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out.append((k.strip(), v.strip()))
+    return out
+
+
+def session_text(name: str) -> str:
+    return f"I'm active for {name} session"
+
+
+async def post_session(name: str) -> dict:
+    async with httpx.AsyncClient(timeout=30) as client:
+        msg = {"chat_id": SCANNER_CHATS.get(SUMMARY_SCANNER) or SCANNER_CHAT_ID, "text": session_text(name)}
+        topic = SCANNERS[SUMMARY_SCANNER][1]
+        if topic:
+            msg["message_thread_id"] = topic
+        await _tg_send(client, msg)
+    return {"ok": True, "text": msg["text"]}
+
+
+async def _session_check(now: datetime):
+    if now.weekday() >= 5:
+        return
+    hm = now.strftime("%H:%M")
+    for name, at in _sessions():
+        # post within 10 minutes of the open (covers the server waking up a little late), once a day
+        try:
+            h, m = (int(x) for x in at.split(":"))
+        except Exception:
+            continue
+        mins = now.hour * 60 + now.minute - (h * 60 + m)
+        key = ("session", name, now.date())
+        if 0 <= mins < 10 and key not in _POSTED:
+            _POSTED.add(key)
+            await post_session(name)
+
+
 async def _summary_loop():
     while True:
         try:
             now = datetime.now(UK)
+            await _session_check(now)
             for kind in _due(now):
                 key = (kind, now.date())
                 if key not in _POSTED:
@@ -1920,6 +1963,16 @@ async def scanner_summary(key: str = "", kind: str = "day", preview: int = 0):
         return {"ok": True, "text": summary_text(kind, now, rows)}
     _POSTED.add((kind, now.date()))  # so the automatic one doesn't post it again tonight
     return await post_summary(kind, now)
+
+
+@app.get("/scanner/session-test")
+async def scanner_session_test(key: str = "", name: str = "London", send: int = 0):
+    """Shows (or with send=1, posts) a session open message."""
+    if not SCANNER_KEY or key != SCANNER_KEY:
+        raise HTTPException(status_code=403)
+    if send:
+        return await post_session(name)
+    return {"ok": True, "text": session_text(name), "times": _sessions()}
 
 
 # ---------- Failed Break trade log as CSV, for the Google Sheets tracker (=IMPORTDATA) ----------
