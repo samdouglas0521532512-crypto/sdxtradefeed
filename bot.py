@@ -1477,6 +1477,18 @@ async def _demo(symbol: str, price: float, side: str, result: str):
             await asyncio.sleep(4)
 
 
+async def _save_fb_chart(client, sid: str, photo: bytes) -> None:
+    """Saves a Failed Break trade's chart as charts/fb_<setup id>.png so the dashboard can show it with the trade."""
+    try:
+        name = "fb_" + re.sub(r"[^A-Za-z0-9_-]", "_", str(sid)) + ".png"
+        r = await client.post(f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/{name}",
+                              headers={**SB_HEADERS, "Content-Type": "image/png", "x-upsert": "true"}, content=photo)
+        if r.status_code >= 300:
+            print("fb chart save failed:", r.status_code, r.text[:200], flush=True)
+    except Exception as exc:
+        print("fb chart save failed:", repr(exc), flush=True)
+
+
 async def _tg_send(client, msg: dict, photo: bytes = None):
     """Send a text message, or a photo with the text as its caption. Returns the message id."""
     if photo:
@@ -1722,6 +1734,8 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
             photo = None
             if fb_new:
                 photo = await _tv_chart(client, d) or _chart(d)  # real TradingView screenshot, else the drawn chart
+                if photo:
+                    await _save_fb_chart(client, sid, photo)  # same screenshot shows on the dashboard's Mech Model Trade Ideas
             tg_msg = await _tg_send(client, msg, photo)
             if fb_new and float(d.get("rf") or 0) > 0:
                 rf_msg = {"chat_id": msg["chat_id"], "text": f"Risk free point @{_fmtc(float(d['rf']), float(d.get('pip') or 0.0001))}"}
