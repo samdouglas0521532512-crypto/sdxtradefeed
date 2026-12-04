@@ -1668,6 +1668,12 @@ async def _scanner_work(d: dict, name: str, ev: str, sid: str):
 
 async def _scanner_post(d: dict, name: str, ev: str, sid: str):
     dash_id = SCANNERS[name][0]
+    # Failed Break only posts the pairs listed in FB_ONLY_PAIRS (default gold only); EURUSD, GBPUSD etc are ignored
+    if name == "SDX Failed Break" and ev != "test":
+        only = [p.strip().upper() for p in os.environ.get("FB_ONLY_PAIRS", "XAUUSD").split(",") if p.strip()]
+        if only and _pair(d) not in only:
+            print("scanner skipped (pair not posted):", _pair(d), ev, sid, flush=True)
+            return
     topic = _topic_for(name, d)
     if ev == "test":
         if not SCANNER_BOT_TOKEN:
