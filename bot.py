@@ -1871,9 +1871,12 @@ async def _closed_trades(client, start: datetime, end: datetime) -> list:
 
 def summary_text(kind: str, now: datetime, rows: list) -> str:
     start, _ = _period(kind, now)
-    title = {"day": f"DAILY RESULTS - {now:%a %-d %b}",
-             "week": f"WEEKLY RESULTS - w/c {start:%-d %b}",
-             "month": f"MONTHLY RESULTS - {now:%B %Y}"}[kind]
+    def _th(n: int) -> str:
+        return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+    wend = start + timedelta(days=6)
+    title = {"day": f"DAILY RESULTS ({now:%a} {_th(now.day)} {now:%b})",
+             "week": f"WEEKLY RESULTS ({_th(start.day)} - {_th(wend.day)} {wend:%b})",
+             "month": f"MONTHLY RESULTS ({now:%B %Y})"}[kind]
     if not rows:
         return f"{title}\n\nNo trades closed. No setups met the rules, so no trades were forced."
     wins = sum(1 for x in rows if x["status"] == "tp")
@@ -1881,7 +1884,7 @@ def summary_text(kind: str, now: datetime, rows: list) -> str:
     bes = sum(1 for x in rows if x["status"] == "be")
     total = sum(_trade_r(x) for x in rows)
     wr = f"{round(100 * wins / (wins + losses))}%" if wins + losses else "-"
-    out = (f"{title}\n\nTrades: {len(rows)}\nWins: {wins} | Losses: {losses} | Breakeven: {bes}\n"
+    out = (f"{title}\n\nTrades: {len(rows)}\nWins: {wins}\nLosses: {losses}\nBreakeven: {bes}\n"
            f"Win rate: {wr}\n\n{_rtxt(total)} ( {_ptxt(total)} )")
     if kind in ("week", "month"):
         groups = {}
