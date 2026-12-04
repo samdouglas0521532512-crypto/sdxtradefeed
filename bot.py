@@ -1317,6 +1317,25 @@ def _pips(x: float) -> str:
 
 
 FB_RISK = os.environ.get("FB_RISK", "1.5%")
+# % of the position closed at the risk free point (set FB_PARTIAL on Render, 0 = no partial)
+try:
+    FB_PARTIAL = max(0.0, min(100.0, float(os.environ.get("FB_PARTIAL", "50"))))
+except ValueError:
+    FB_PARTIAL = 50.0
+
+
+def _fb_trade_r(entry, sl, tp, rf, status: str, rf_hit=True) -> float:
+    """R for a gold trade, counting the partial closed at the risk free point."""
+    risk = abs(float(entry) - float(sl))
+    p = FB_PARTIAL / 100
+    rf_r = abs(float(rf) - float(entry)) / risk if rf and float(rf) else 0.0
+    if status == "sl":
+        return -1.0
+    if status == "tp":
+        return p * rf_r + (1 - p) * abs(float(tp) - float(entry)) / risk if rf_r else abs(float(tp) - float(entry)) / risk
+    if status == "be":
+        return p * rf_r if rf_hit else 0.0
+    return 0.0
 
 
 def _fb_pip(d: dict) -> float:
@@ -1338,7 +1357,8 @@ def scanner_text(ev: str, d: dict, name: str) -> str:
         return (f"{d['symbol']} {d['side'].upper()} {order} \n\n@{_fmtc(e, pip)} \n\n"
                 f"SL {_fmtc(sl, pip)} ( {_pips(abs(e - sl) / pip)} pips ) \n\n"
                 f"TP {_fmtc(tp, pip)} ( {_pips(abs(tp - e) / pip)} pips )\n\n"
-                f"Risk ={FB_RISK}")
+                + (f"Risk free point {_fmtc(float(d['rf']), pip)} ( {_pips(abs(float(d['rf']) - e) / pip)} pips )\n\n" if float(d.get("rf") or 0) else "")
+                + f"Risk ={FB_RISK}")
     if name == "SDX Failed Break" and ev == "ready":
         lvl, ext = float(d["entry"]), float(d["sl"])
         buy = d["side"] == "buy"
@@ -1351,14 +1371,27 @@ def scanner_text(ev: str, d: dict, name: str) -> str:
     if name == "SDX Failed Break" and ev == "cancel":
         return "No entry ❌\n\nThe setup didn't confirm, no trade"
     if name == "SDX Failed Break" and ev == "rf":
+        if FB_PARTIAL and float(d.get("rf") or 0):
+            e, sl, rf = (float(d[k]) for k in ("entry", "sl", "rf"))
+            fp = _fb_pip(d)
+            part = f"{FB_PARTIAL:g}"
+            return (f"Risk free point hit ✅\n\nClose {part}% now ( +{_r(abs(rf - e) / abs(e - sl))}R / +{_pips(abs(rf - e) / fp)} pips on that part ) "
+                    f"and move SL to entry\n\nLet the rest run to TP")
         return "Risk free point hit ✅\n\nGo risk free"
+    if name == "SDX Failed Break" and ev == "be" and FB_PARTIAL and float(d.get("rf") or 0):
+        br = _fb_trade_r(d["entry"], d["sl"], d["tp"], d["rf"], "be")
+        return f"Rest of the position closed at entry ✅\n\n+{_r(br)}R Secured on this position from the partial"
     if name == "SDX Failed Break" and ev in ("tp", "sl"):
         e, sl, tp = (float(d[k]) for k in ("entry", "sl", "tp"))
         fp = _fb_pip(d)
         if ev == "sl":
             return f"SL HIT -1R ( -{_pips(abs(e - sl) / fp)} pips ) ❌"
-        head = (f"Take Profit Hit ✅\n\n+{_r(abs(tp - e) / abs(e - sl))}R ( +{_pips(abs(tp - e) / fp)} pips ) "
-                f"Secured on this position")
+        tr = _fb_trade_r(e, sl, tp, d.get("rf"), "tp")
+        if FB_PARTIAL and float(d.get("rf") or 0):
+            head = (f"Take Profit Hit ✅\n\n+{_r(tr)}R Secured on this position ( partial at the risk free point + the rest at TP )")
+        else:
+            head = (f"Take Profit Hit ✅\n\n+{_r(tr)}R ( +{_pips(abs(tp - e) / fp)} pips ) "
+                    f"Secured on this position")
         if d.get("month_r") is None:
             return head
         m = float(d["month_r"])
@@ -1450,7 +1483,7 @@ async def _demo(symbol: str, price: float, side: str, result: str):
         ready = {**ready, "entry": str(swing), "sl": str(sl_tip)}
     except Exception as exc:
         print("demo chart failed:", repr(exc), flush=True)
-    steps = [("new", base), ("rfat", base), ("rf", base)]
+    steps = [("new", base), ("rf", base)]
     steps.append(("tp", {**base, "month_r": 4.0}) if result == "tp" else ("be", {**base, "r": "0"}) if result == "be" else ("sl", base))
     chat = SCANNER_CHATS.get(name) or SCANNER_CHAT_ID
     topic = _topic_for(name, base)
@@ -1721,16 +1754,13 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
                 start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
                 done = (await client.get(f"{SUPABASE_URL}/rest/v1/scanner_signals", headers=SB_HEADERS,
                                          params={"scanner": f"eq.{dash_id}", "created_at": f"gte.{start}",
-                                                 "status": "in.(tp,sl,be)", "select": "entry,sl,tp,status,setup_id"})).json()
+                                                 "status": "in.(tp,sl,be)", "select": "entry,sl,tp,rf,rf_hit,status,setup_id"})).json()
                 mr = 0.0
                 for x in done:
                     if x.get("setup_id") == sid:
                         continue
-                    if x["status"] == "tp":
-                        mr += abs(float(x["tp"]) - float(x["entry"])) / abs(float(x["entry"]) - float(x["sl"]))
-                    elif x["status"] == "sl":
-                        mr -= 1
-                mr += abs(float(d["tp"]) - float(d["entry"])) / abs(float(d["entry"]) - float(d["sl"]))
+                    mr += _trade_r(x)
+                mr += _fb_trade_r(d["entry"], d["sl"], d["tp"], d.get("rf"), "tp")
                 d = {**d, "month_r": round(mr, 1)}
             except Exception as exc:
                 print("month R failed:", repr(exc), flush=True)
@@ -1748,7 +1778,7 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
                 if photo:
                     await _save_fb_chart(client, sid, photo)  # same screenshot shows on the dashboard's Mech Model Trade Ideas
             tg_msg = await _tg_send(client, msg, photo)
-            if fb_new and float(d.get("rf") or 0) > 0:
+            if False and fb_new and float(d.get("rf") or 0) > 0:
                 rf_msg = {"chat_id": msg["chat_id"], "text": f"Risk free point @{_fmtc(float(d['rf']), float(d.get('pip') or 0.0001))}"}
                 if topic:
                     rf_msg["message_thread_id"] = topic
@@ -1799,6 +1829,8 @@ def _risk_pct() -> float:
 
 
 def _trade_r(x: dict) -> float:
+    if "rf" in x:
+        return _fb_trade_r(x["entry"], x["sl"], x["tp"], x.get("rf"), x["status"], x.get("rf_hit"))
     if x["status"] == "sl":
         return -1.0
     if x["status"] == "tp":
@@ -1833,7 +1865,7 @@ async def _closed_trades(client, start: datetime, end: datetime) -> list:
                              params=[("scanner", f"eq.{dash_id}"), ("status", "in.(tp,sl,be)"),
                                      ("updated_at", f"gte.{start.astimezone(timezone.utc).isoformat()}"),
                                      ("updated_at", f"lt.{end.astimezone(timezone.utc).isoformat()}"),
-                                     ("select", "entry,sl,tp,status,updated_at"), ("order", "updated_at.asc")])).json()
+                                     ("select", "entry,sl,tp,rf,rf_hit,status,updated_at"), ("order", "updated_at.asc")])).json()
     return rows if isinstance(rows, list) else []
 
 
