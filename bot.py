@@ -1887,7 +1887,7 @@ def summary_text(kind: str, now: datetime, rows: list) -> str:
     out = (f"{title}\n\nTrades: {len(rows)}\nWins: {wins}\nLosses: {losses}\nBreakeven: {bes}\n"
            f"Win rate: {wr}\n\n{_rtxt(total)} ( {_ptxt(total)} )")
     if kind in ("week", "month"):
-        groups = {}
+        groups = {k: 0.0 for k in ("Mon", "Tue", "Wed", "Thu", "Fri")} if kind == "week" else {}
         for x in rows:
             t = datetime.fromisoformat(x["updated_at"].replace("Z", "+00:00")).astimezone(UK)
             key = f"{t:%a}" if kind == "week" else f"w/c {(t - timedelta(days=t.weekday())):%-d %b}"
