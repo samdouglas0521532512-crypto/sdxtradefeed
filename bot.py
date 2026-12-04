@@ -1893,13 +1893,24 @@ def summary_text(kind: str, now: datetime, rows: list) -> str:
     return out
 
 
+def _gold_topic() -> int:
+    """The topic the gold trades go in (Mech Model). Session messages go here too."""
+    return _topic_for(SUMMARY_SCANNER, {"symbol": "XAUUSD"})
+
+
+def _results_topic() -> int:
+    """Daily / weekly / monthly results go in the Trade Tracker topic (FB_RESULTS_TOPIC on Render), else with the trades."""
+    v = os.environ.get("FB_RESULTS_TOPIC", "").strip()
+    return int(v) if v.isdigit() else _gold_topic()
+
+
 async def post_summary(kind: str, now: datetime = None) -> dict:
     now = now or datetime.now(UK)
     start, end = _period(kind, now)
     async with httpx.AsyncClient(timeout=30) as client:
         rows = await _closed_trades(client, start, end)
         msg = {"chat_id": SCANNER_CHATS.get(SUMMARY_SCANNER) or SCANNER_CHAT_ID, "text": summary_text(kind, now, rows)}
-        topic = SCANNERS[SUMMARY_SCANNER][1]
+        topic = _results_topic()
         if topic:
             msg["message_thread_id"] = topic
         await _tg_send(client, msg)
@@ -1943,7 +1954,7 @@ def session_text(name: str) -> str:
 async def post_session(name: str) -> dict:
     async with httpx.AsyncClient(timeout=30) as client:
         msg = {"chat_id": SCANNER_CHATS.get(SUMMARY_SCANNER) or SCANNER_CHAT_ID, "text": session_text(name)}
-        topic = SCANNERS[SUMMARY_SCANNER][1]
+        topic = _gold_topic()
         if topic:
             msg["message_thread_id"] = topic
         await _tg_send(client, msg)
