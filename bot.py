@@ -1932,8 +1932,12 @@ def _sessions() -> list:
     return out
 
 
+_SESSION_FLAGS = {"London": "🇬🇧", "New York": "🇺🇸", "Asia": "🇯🇵"}
+
+
 def session_text(name: str) -> str:
-    return f"I'm active for {name} session"
+    flag = _SESSION_FLAGS.get(name, "")
+    return f"I’m active for {name} session {flag}".rstrip()
 
 
 async def post_session(name: str) -> dict:
