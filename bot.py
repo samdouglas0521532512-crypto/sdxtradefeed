@@ -1338,6 +1338,17 @@ def _fb_trade_r(entry, sl, tp, rf, status: str, rf_hit=True) -> float:
     return 0.0
 
 
+def _fb_only() -> list:
+    """Pairs the Failed Break posts (FB_ONLY_PAIRS on Render, default gold only)."""
+    return [p.strip().upper() for p in os.environ.get("FB_ONLY_PAIRS", "XAUUSD").split(",") if p.strip()]
+
+
+def _fb_keep(x: dict) -> bool:
+    """True if a saved trade is one of the posted pairs, so old EURUSD / GBPUSD trades stay out of the results."""
+    only = _fb_only()
+    return not only or _pair({"symbol": x.get("symbol")}) in only
+
+
 def _fb_pip(d: dict) -> float:
     """Pip size for a Failed Break pair: what the alert sends, else gold 0.1, GER30 1 point, FX 0.0001."""
     try:
@@ -1703,7 +1714,7 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
     dash_id = SCANNERS[name][0]
     # Failed Break only posts the pairs listed in FB_ONLY_PAIRS (default gold only); EURUSD, GBPUSD etc are ignored
     if name == "SDX Failed Break" and ev != "test":
-        only = [p.strip().upper() for p in os.environ.get("FB_ONLY_PAIRS", "XAUUSD").split(",") if p.strip()]
+        only = _fb_only()
         if only and _pair(d) not in only:
             print("scanner skipped (pair not posted):", _pair(d), ev, sid, flush=True)
             return
@@ -1754,10 +1765,10 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
                 start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
                 done = (await client.get(f"{SUPABASE_URL}/rest/v1/scanner_signals", headers=SB_HEADERS,
                                          params={"scanner": f"eq.{dash_id}", "created_at": f"gte.{start}",
-                                                 "status": "in.(tp,sl,be)", "select": "entry,sl,tp,rf,rf_hit,status,setup_id"})).json()
+                                                 "status": "in.(tp,sl,be)", "select": "symbol,entry,sl,tp,rf,rf_hit,status,setup_id"})).json()
                 mr = 0.0
                 for x in done:
-                    if x.get("setup_id") == sid:
+                    if x.get("setup_id") == sid or not _fb_keep(x):
                         continue
                     mr += _trade_r(x)
                 mr += _fb_trade_r(d["entry"], d["sl"], d["tp"], d.get("rf"), "tp")
@@ -1777,6 +1788,11 @@ async def _scanner_post(d: dict, name: str, ev: str, sid: str):
                 photo = await _tv_chart(client, d) or _chart(d)  # real TradingView screenshot, else the drawn chart
                 if photo:
                     await _save_fb_chart(client, sid, photo)  # same screenshot shows on the dashboard's Mech Model Trade Ideas
+            elif name == "SDX Failed Break" and ev in ("rf", "tp", "sl", "be", "close"):
+                if not d.get("tf") and row:
+                    t = str(row.get("tf") or "M5").upper()
+                    d = {**d, "tf": str(int(t[1:]) * 60) if t.startswith("H") and t[1:].isdigit() else (t[1:] if t[1:].isdigit() else "5")}
+                photo = await _tv_chart(client, d)  # fresh TradingView screenshot with each update
             tg_msg = await _tg_send(client, msg, photo)
             if False and fb_new and float(d.get("rf") or 0) > 0:
                 rf_msg = {"chat_id": msg["chat_id"], "text": f"Risk free point @{_fmtc(float(d['rf']), float(d.get('pip') or 0.0001))}"}
@@ -1865,8 +1881,8 @@ async def _closed_trades(client, start: datetime, end: datetime) -> list:
                              params=[("scanner", f"eq.{dash_id}"), ("status", "in.(tp,sl,be)"),
                                      ("updated_at", f"gte.{start.astimezone(timezone.utc).isoformat()}"),
                                      ("updated_at", f"lt.{end.astimezone(timezone.utc).isoformat()}"),
-                                     ("select", "entry,sl,tp,rf,rf_hit,status,updated_at"), ("order", "updated_at.asc")])).json()
-    return rows if isinstance(rows, list) else []
+                                     ("select", "symbol,entry,sl,tp,rf,rf_hit,status,updated_at"), ("order", "updated_at.asc")])).json()
+    return [x for x in rows if _fb_keep(x)] if isinstance(rows, list) else []
 
 
 def summary_text(kind: str, now: datetime, rows: list) -> str:
