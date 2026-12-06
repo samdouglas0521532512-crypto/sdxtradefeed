@@ -128,7 +128,7 @@ async def save_chart(client: httpx.AsyncClient, post: dict) -> str | None:
     return f"{SUPABASE_URL}/storage/v1/object/public/{BUCKET}/{name}"
 
 
-async def save_message(post: dict, edited: bool) -> None:
+async def save_message(post: dict, edited: bool, feed: str = "") -> None:
     text = post.get("text") or post.get("caption") or ""
     entities = post.get("entities") or post.get("caption_entities")
     async with httpx.AsyncClient(timeout=30) as client:
@@ -141,6 +141,8 @@ async def save_message(post: dict, edited: bool) -> None:
             "reply_to": (post.get("reply_to_message") or {}).get("message_id"),
             "kind": classify(text),
         }
+        if feed:
+            row["feed"] = feed
         if edited:
             row["edited_at"] = datetime.fromtimestamp(
                 post.get("edit_date", post["date"]), timezone.utc
@@ -172,6 +174,13 @@ async def telegram(request: Request):
     if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
         raise HTTPException(status_code=403)
     update = await request.json()
+    # XAUUSD Vault: posts in the Vault topic of the Trade Service group (VAULT_CHAT_ID + VAULT_TOPIC on Render)
+    gpost = update.get("message") or update.get("edited_message")
+    if gpost is not None:
+        vchat, vtopic = os.environ.get("VAULT_CHAT_ID", "").strip(), os.environ.get("VAULT_TOPIC", "").strip()
+        if vchat and str(gpost["chat"]["id"]) == vchat and vtopic and str(gpost.get("message_thread_id", "")) == vtopic:
+            await save_message(gpost, "edited_message" in update, "vault")
+        return {"ok": True}
     post = update.get("channel_post")
     edited = False
     if post is None:
@@ -183,6 +192,20 @@ async def telegram(request: Request):
         return {"ok": True}
     await save_message(post, edited)
     return {"ok": True}
+
+
+@app.get("/telegram/allow-groups")
+async def telegram_allow_groups(key: str = ""):
+    """Lets the feed bot receive group messages too (needed for XAUUSD Vault). Open once."""
+    if not SCANNER_KEY or key != SCANNER_KEY:
+        raise HTTPException(status_code=403)
+    async with httpx.AsyncClient(timeout=30) as client:
+        info = (await client.get(f"{TG_API}/getWebhookInfo")).json().get("result", {})
+        url = info.get("url") or "https://sdxtradefeed.onrender.com/telegram"
+        r = (await client.post(f"{TG_API}/setWebhook", json={
+            "url": url, "secret_token": WEBHOOK_SECRET,
+            "allowed_updates": ["channel_post", "edited_channel_post", "message", "edited_message"]})).json()
+    return {"ok": r.get("ok"), "description": r.get("description")}
 
 
 # ---------- Trade Service login with Telegram ----------
