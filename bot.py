@@ -1282,6 +1282,10 @@ def _pair(d: dict) -> str:
 def _topic_for(name: str, d: dict) -> int:
     """Telegram topic for this message: the pair's own topic for the Failed Break, else the scanner's topic."""
     if name == "SDX Failed Break":
+        # FB_MECH_TOPIC on Render = the Mech Model topic. When set, every Failed Break post goes there.
+        mech = os.environ.get("FB_MECH_TOPIC", "").strip()
+        if mech.isdigit():
+            return int(mech)
         t = _fb_topics().get(_pair(d))
         if t:
             return t
@@ -1919,7 +1923,7 @@ def _gold_topic() -> int:
 
 def _results_topic() -> int:
     """Daily / weekly / monthly results go in the Trade Tracker topic (FB_RESULTS_TOPIC on Render), else with the trades."""
-    v = os.environ.get("FB_RESULTS_TOPIC", "").strip()
+    v = os.environ.get("FB_MECH_TOPIC", "").strip() or os.environ.get("FB_RESULTS_TOPIC", "").strip()
     return int(v) if v.isdigit() else _gold_topic()
 
 
@@ -1938,7 +1942,14 @@ async def post_summary(kind: str, now: datetime = None) -> dict:
 
 def _due(now: datetime) -> list:
     """Which summaries are due right now: daily every weekday, weekly on Friday, monthly on the last weekday of the month."""
-    if now.weekday() >= 5 or now.strftime("%H:%M") < SUMMARY_TIME:
+    # only inside a 30 minute window after SUMMARY_TIME. Before, it posted any time after 21:00, so every
+    # time the server woke up or restarted later that night it sent the same results again.
+    try:
+        h, m = (int(x) for x in SUMMARY_TIME.split(":"))
+    except Exception:
+        h, m = 21, 0
+    mins = now.hour * 60 + now.minute - (h * 60 + m)
+    if now.weekday() >= 5 or not 0 <= mins < 30:
         return []
     due = ["day"]
     if now.weekday() == 4:
@@ -1981,6 +1992,9 @@ async def post_session(name: str) -> dict:
 
 
 async def _session_check(now: datetime):
+    # session open messages are off unless SESSION_MESSAGES=on is set on Render
+    if os.environ.get("SESSION_MESSAGES", "off").strip().lower() != "on":
+        return
     if now.weekday() >= 5:
         return
     hm = now.strftime("%H:%M")
@@ -2035,6 +2049,31 @@ async def scanner_summary(key: str = "", kind: str = "day", preview: int = 0):
         return {"ok": True, "text": summary_text(kind, now, rows)}
     _POSTED.add((kind, now.date()))  # so the automatic one doesn't post it again tonight
     return await post_summary(kind, now)
+
+
+@app.get("/scanner/find-chats")
+async def scanner_find_chats(key: str = ""):
+    """Lists the chats (and topics) the scanner bot has seen lately, with their IDs.
+    Post any message in each chat first, then open this link."""
+    if not SCANNER_KEY or key != SCANNER_KEY:
+        raise HTTPException(status_code=403)
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = (await client.get(f"{SCANNER_TG}/getUpdates", params={"limit": 100})).json()
+    if not r.get("ok"):
+        return {"ok": False, "error": r.get("description")}
+    seen = {}
+    for u in r.get("result", []):
+        m = u.get("message") or u.get("channel_post") or u.get("edited_message") or u.get("my_chat_member") or {}
+        c = m.get("chat") or {}
+        if not c.get("id"):
+            continue
+        topic = m.get("message_thread_id") if m.get("is_topic_message") else None
+        tname = ((m.get("reply_to_message") or {}).get("forum_topic_created") or {}).get("name") or (m.get("forum_topic_created") or {}).get("name")
+        k = (c["id"], topic)
+        seen[k] = {"chat": c.get("title") or c.get("username") or c.get("first_name"), "type": c.get("type"),
+                   "chat_id": c["id"], "topic_id": topic, "topic_name": tname or seen.get(k, {}).get("topic_name"),
+                   "last_message": (m.get("text") or "")[:40]}
+    return {"ok": True, "chats": list(seen.values())}
 
 
 @app.get("/scanner/session-test")
