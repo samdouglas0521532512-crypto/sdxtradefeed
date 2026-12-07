@@ -2007,7 +2007,8 @@ def session_text(name: str) -> str:
 async def post_session(name: str) -> dict:
     async with httpx.AsyncClient(timeout=30) as client:
         msg = {"chat_id": SCANNER_CHATS.get(SUMMARY_SCANNER) or SCANNER_CHAT_ID, "text": session_text(name)}
-        topic = _gold_topic()
+        mech = os.environ.get("FB_MECH_TOPIC", "").strip()
+        topic = int(mech) if mech.isdigit() else _gold_topic()
         if topic:
             msg["message_thread_id"] = topic
         await _tg_send(client, msg)
@@ -2015,8 +2016,8 @@ async def post_session(name: str) -> dict:
 
 
 async def _session_check(now: datetime):
-    # session open messages are off unless SESSION_MESSAGES=on is set on Render
-    if os.environ.get("SESSION_MESSAGES", "off").strip().lower() != "on":
+    # session open messages are on unless SESSION_MESSAGES=off is set on Render
+    if os.environ.get("SESSION_MESSAGES", "on").strip().lower() == "off":
         return
     if now.weekday() >= 5:
         return
