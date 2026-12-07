@@ -177,9 +177,16 @@ async def telegram(request: Request):
     # XAUUSD Vault: posts in the Vault topic of the Trade Service group (VAULT_CHAT_ID + VAULT_TOPIC on Render)
     gpost = update.get("message") or update.get("edited_message")
     if gpost is not None:
-        vchat, vtopic = os.environ.get("VAULT_CHAT_ID", "").strip(), os.environ.get("VAULT_TOPIC", "").strip()
-        if vchat and str(gpost["chat"]["id"]) == vchat and vtopic and str(gpost.get("message_thread_id", "")) == vtopic:
-            await save_message(gpost, "edited_message" in update, "vault")
+        # Trade Service group: SDX Trade Ideas topic -> SDX page, XAUUSD Vault topic -> Vault page
+        gchat = os.environ.get("VAULT_CHAT_ID", "-1003904361216").strip()
+        vtopic = os.environ.get("VAULT_TOPIC", "316").strip()
+        stopic = os.environ.get("SDX_TOPIC", "5").strip()
+        thread = str(gpost.get("message_thread_id", ""))
+        if gchat and str(gpost["chat"]["id"]) == gchat:
+            if vtopic and thread == vtopic:
+                await save_message(gpost, "edited_message" in update, "vault")
+            elif stopic and thread == stopic:
+                await save_message(gpost, "edited_message" in update)
         return {"ok": True}
     post = update.get("channel_post")
     edited = False
@@ -192,6 +199,57 @@ async def telegram(request: Request):
         return {"ok": True}
     await save_message(post, edited)
     return {"ok": True}
+
+
+# ---------- Trade Ideas results from the Trade Tracker Google Sheet ----------
+TRACKER_SHEET = os.environ.get("TRACKER_SHEET_ID", "1hf7IaPnxDHnBT7sTHePSlr-8w-fDamM7o0WN48ywj_c").strip()
+TRACKER_TABS = {"sdx": "SDX Trade Ideas", "mech": "Mech Model Trade Ideas", "vault": "XAUUSD Vault"}
+_sheet_cache: dict = {}
+
+
+def _num(v: str):
+    m = re.search(r"-?\d+(?:\.\d+)?", (v or "").replace(",", ""))
+    return float(m.group(0)) if m else None
+
+
+@app.get("/sheet/results")
+async def sheet_results(page: str = "sdx"):
+    """Every trade on that page's tab of the Trade Tracker sheet: [month, pair, W/L, RR, risk %, R]. Cached for 5 minutes."""
+    import csv
+    import io
+    tab = TRACKER_TABS.get(page)
+    if not tab:
+        raise HTTPException(status_code=404)
+    hit = _sheet_cache.get(page)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    url = f"https://docs.google.com/spreadsheets/d/{TRACKER_SHEET}/gviz/tq"
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        r = await client.get(url, params={"tqx": "out:csv", "sheet": tab, "range": "A:F"})
+    if r.status_code != 200 or r.text.lstrip().startswith("<"):
+        if hit:
+            return hit[1]
+        return {"ok": False, "trades": [], "error": "Could not read the sheet"}
+    rows = list(csv.reader(io.StringIO(r.text)))
+    trades, month = [], ""
+    for row in rows[1:]:
+        row = (row + [""] * 6)[:6]
+        if row[0].strip():
+            month = row[0].strip()
+        wl = row[2].strip().lower()
+        res = "tp" if wl == "win" else "sl" if wl == "loss" else "be" if wl in ("be", "breakeven") else ""
+        if not res or not month:
+            continue
+        rr = _num(row[5])
+        if rr is None:
+            rr = -1.0 if res == "sl" else 0.0 if res == "be" else (_num(row[3].split(":")[-1]) or 0.0)
+        if res == "sl" and rr > 0:
+            rr = -rr
+        risk = _num(row[4])
+        trades.append([month, row[1].strip(), res, row[3].strip(), risk, rr])
+    out = {"ok": True, "trades": trades, "at": datetime.now(timezone.utc).isoformat()}
+    _sheet_cache[page] = (time.time(), out)
+    return out
 
 
 @app.get("/telegram/allow-groups")
