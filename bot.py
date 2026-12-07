@@ -213,10 +213,12 @@ def _num(v: str):
 
 
 @app.get("/sheet/results")
-async def sheet_results(page: str = "sdx"):
+async def sheet_results(response: Response, page: str = "sdx"):
     """Every trade on that page's tab of the Trade Tracker sheet: [month, pair, W/L, RR, risk %, R]. Cached for 5 minutes."""
     import csv
     import io
+    # public read-only results, so the dashboard can load them from any of its domains
+    response.headers["Access-Control-Allow-Origin"] = "*"
     tab = TRACKER_TABS.get(page)
     if not tab:
         raise HTTPException(status_code=404)
