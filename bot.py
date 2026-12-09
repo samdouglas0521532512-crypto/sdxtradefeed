@@ -2206,3 +2206,99 @@ async def scanner_backtest_csv():
     """Failed Break Mech Model backtest trades (same trades as the dashboard's Mech groups), for the Google Sheets tracker."""
     from fastapi.responses import FileResponse
     return FileResponse(os.path.join(os.path.dirname(os.path.abspath(__file__)), "backtest.csv"), media_type="text/csv")
+
+
+# ---------- Free training sign-ups (public page, no login) ----------
+# Each sign-up is saved in journal_items (kind "training_reg") under the owner's account,
+# so no new table is needed. One row per email: signing up again updates it.
+OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "samdouglas@sdtradingeducation.com").strip().lower()
+_owner_id = {"id": None}
+_training_hits: dict = {}
+_EMAIL_OK = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+async def _owner_user_id(client: httpx.AsyncClient) -> str:
+    if _owner_id["id"]:
+        return _owner_id["id"]
+    users = (await client.get(f"{SUPABASE_URL}/auth/v1/admin/users", headers=SB_HEADERS,
+                              params={"per_page": "1000"})).json().get("users", [])
+    for u in users:
+        if (u.get("email") or "").lower() == OWNER_EMAIL:
+            _owner_id["id"] = u["id"]
+            return u["id"]
+    raise HTTPException(status_code=500, detail="owner_account_missing")
+
+
+@app.post("/training/register")
+async def training_register(request: Request):
+    # simple limit: 6 sign-ups per address every 10 minutes
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "")).split(",")[0].strip()
+    now = time.time()
+    hits = [t for t in _training_hits.get(ip, []) if now - t < 600]
+    if len(hits) >= 6:
+        raise HTTPException(status_code=429, detail="too_many")
+    _training_hits[ip] = hits + [now]
+
+    body = await request.json()
+    name = str(body.get("name") or "").strip()[:80]
+    email = str(body.get("email") or "").strip().lower()[:120]
+    phone = str(body.get("phone") or "").strip()[:40]
+    telegram = str(body.get("telegram") or "").strip().lstrip("@")[:40]
+    slot = str(body.get("slot") or "").strip()[:120]
+    level = str(body.get("level") or "").strip()[:40]
+    if str(body.get("website") or ""):  # hidden field only bots fill in
+        return {"ok": True}
+    if not name:
+        raise HTTPException(status_code=400, detail="name_needed")
+    if not _EMAIL_OK.match(email):
+        raise HTTPException(status_code=400, detail="email_bad")
+
+    data = {"name": name, "email": email, "phone": phone, "telegram": telegram,
+            "slot": slot, "level": level, "at": _now_iso()}
+    async with httpx.AsyncClient(timeout=30) as client:
+        owner = await _owner_user_id(client)
+        found = (await client.get(f"{SUPABASE_URL}/rest/v1/journal_items", headers=SB_HEADERS,
+                                  params={"kind": "eq.training_reg", "data->>email": f"eq.{email}",
+                                          "select": "id,data"})).json()
+        if isinstance(found, list) and found:
+            data["at"] = (found[0].get("data") or {}).get("at") or data["at"]
+            data["updated"] = _now_iso()
+            await client.patch(f"{SUPABASE_URL}/rest/v1/journal_items", headers=JSON_HDR,
+                               params={"id": f"eq.{found[0]['id']}"}, json={"data": data})
+            return {"ok": True, "again": True}
+        r = await client.post(f"{SUPABASE_URL}/rest/v1/journal_items", headers=JSON_HDR,
+                              json={"user_id": owner, "kind": "training_reg", "data": data})
+        if r.status_code >= 300:
+            raise HTTPException(status_code=500, detail="save_failed")
+        return {"ok": True}
+
+
+@app.get("/training/count")
+async def training_count():
+    async with httpx.AsyncClient(timeout=30) as client:
+        rows = await sb_all(client, "journal_items", {"select": "data", "kind": "eq.training_reg"})
+    per = {}
+    for r in rows:
+        s = (r.get("data") or {}).get("slot") or ""
+        per[s] = per.get(s, 0) + 1
+    return {"total": len(rows), "per_slot": per}
+
+
+@app.get("/admin/training")
+async def admin_training(request: Request):
+    async with httpx.AsyncClient(timeout=30) as client:
+        await _admin(request, client)
+        rows = await sb_all(client, "journal_items", {"select": "id,data,created_at", "kind": "eq.training_reg"})
+    out = [{"id": r["id"], **(r.get("data") or {})} for r in rows]
+    out.sort(key=lambda x: x.get("at") or "", reverse=True)
+    return {"signups": out}
+
+
+@app.post("/admin/training/remove")
+async def admin_training_remove(request: Request):
+    body = await request.json()
+    async with httpx.AsyncClient(timeout=30) as client:
+        await _admin(request, client)
+        await client.request("DELETE", f"{SUPABASE_URL}/rest/v1/journal_items", headers=SB_HEADERS,
+                             params={"id": f"eq.{body.get('id')}", "kind": "eq.training_reg"})
+    return {"ok": True}
