@@ -1979,6 +1979,7 @@ def summary_text(kind: str, now: datetime, rows: list) -> str:
     wend = start + timedelta(days=6)
     title = {"day": f"DAILY RESULTS ({now:%a} {_th(now.day)} {now:%b})",
              "week": f"WEEKLY RESULTS ({_th(start.day)} - {_th(wend.day)} {wend:%b})",
+             "mtd": f"{now:%B}".upper() + f" SO FAR ({now:%a} {_th(now.day)} {now:%b})",
              "month": f"MONTHLY RESULTS ({now:%B %Y})"}[kind]
     if not rows:
         return f"{title}\n\nNo trades closed. No setups met the rules, so no trades were forced."
@@ -1989,7 +1990,7 @@ def summary_text(kind: str, now: datetime, rows: list) -> str:
     wr = f"{round(100 * wins / (wins + losses))}%" if wins + losses else "-"
     out = (f"{title}\n\nTrades: {len(rows)}\nWins: {wins}\nLosses: {losses}\nBreakeven: {bes}\n"
            f"Win rate: {wr}\n\n{_rtxt(total)} ( {_ptxt(total)} )")
-    if kind in ("week", "month"):
+    if kind in ("week", "month", "mtd"):
         groups = {k: 0.0 for k in ("Mon", "Tue", "Wed", "Thu", "Fri")} if kind == "week" else {}
         for x in rows:
             t = datetime.fromisoformat(x["updated_at"].replace("Z", "+00:00")).astimezone(UK)
@@ -2024,7 +2025,8 @@ async def post_summary(kind: str, now: datetime = None) -> dict:
 
 
 def _due(now: datetime) -> list:
-    """Which summaries are due right now: daily every weekday, weekly on Friday, monthly on the last weekday of the month."""
+    """Which summaries are due right now: month so far every weekday, and the full monthly results on the last weekday
+    of the month instead. The separate daily and weekly results are no longer posted (they can still be previewed)."""
     # only inside a 30 minute window after SUMMARY_TIME. Before, it posted any time after 21:00, so every
     # time the server woke up or restarted later that night it sent the same results again.
     try:
@@ -2034,15 +2036,10 @@ def _due(now: datetime) -> list:
     mins = now.hour * 60 + now.minute - (h * 60 + m)
     if now.weekday() >= 5 or not 0 <= mins < 30:
         return []
-    due = ["day"]
-    if now.weekday() == 4:
-        due.append("week")
     nxt = now + timedelta(days=1)
     while nxt.weekday() >= 5:
         nxt += timedelta(days=1)
-    if nxt.month != now.month:
-        due.append("month")
-    return due
+    return ["month"] if nxt.month != now.month else ["mtd"]
 
 
 # ---------- session open messages for the Failed Break channel ----------
@@ -2123,7 +2120,7 @@ async def scanner_summary(key: str = "", kind: str = "day", preview: int = 0):
     """Post (or with preview=1, just show) the daily / weekly / monthly results now."""
     if not SCANNER_KEY or key != SCANNER_KEY:
         raise HTTPException(status_code=403)
-    if kind not in ("day", "week", "month"):
+    if kind not in ("day", "week", "month", "mtd"):
         raise HTTPException(status_code=400, detail="kind must be day, week or month")
     now = datetime.now(UK)
     if preview:
