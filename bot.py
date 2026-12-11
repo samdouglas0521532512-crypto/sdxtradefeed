@@ -1983,9 +1983,12 @@ def summary_text(kind: str, now: datetime, rows: list) -> str:
              "month": f"MONTHLY RESULTS ({now:%B %Y})"}[kind]
     if not rows:
         return f"{title}\n\nNo trades closed. No setups met the rules, so no trades were forced."
-    wins = sum(1 for x in rows if x["status"] == "tp")
-    losses = sum(1 for x in rows if x["status"] == "sl")
-    bes = sum(1 for x in rows if x["status"] == "be")
+    # a trade is a win if it made profit (e.g. partial taken then the rest closed at entry), a loss if it lost,
+    # and breakeven only if it made nothing
+    rs = [round(_trade_r(x), 2) for x in rows]
+    wins = sum(1 for r in rs if r > 0)
+    losses = sum(1 for r in rs if r < 0)
+    bes = sum(1 for r in rs if r == 0)
     total = sum(_trade_r(x) for x in rows)
     wr = f"{round(100 * wins / (wins + losses))}%" if wins + losses else "-"
     out = (f"{title}\n\nTrades: {len(rows)}\nWins: {wins}\nLosses: {losses}\nBreakeven: {bes}\n"
@@ -2187,14 +2190,14 @@ async def scanner_trades_csv():
     w = csv.writer(out)
     w.writerow(["Date", "Time (UK)", "Pair", "Timeframe", "Direction", "Entry", "SL", "TP",
                 "Risk free hit", "Result", "R"])
-    names = {"tp": "Win", "sl": "Loss", "be": "Breakeven", "triggered": "Open"}
     for x in rows:
         t = datetime.fromisoformat(x["created_at"].replace("Z", "+00:00")).astimezone(UK)
         pair = _pair({"symbol": x.get("symbol")}) or str(x.get("symbol") or "")
         r = "" if x["status"] == "triggered" else round(_trade_r(x), 2)
+        res = "Open" if r == "" else "Win" if r > 0 else "Loss" if r < 0 else "Breakeven"
         w.writerow([t.strftime("%Y-%m-%d"), t.strftime("%H:%M"), pair, x.get("tf") or "",
                     "Buy" if x.get("side") == "buy" else "Sell", x["entry"], x["sl"], x["tp"],
-                    "Yes" if x.get("rf_hit") else "No", names.get(x["status"], x["status"]), r])
+                    "Yes" if x.get("rf_hit") else "No", res, r])
     return PlainTextResponse(out.getvalue(), media_type="text/csv")
 
 
